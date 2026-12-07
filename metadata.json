@@ -1,0 +1,6 @@
+{
+  "name": "纸阅声 FolioCast",
+  "description": "温润纸感社论风离线 RSS 阅读器与播客播放器，支持自定义源与分类、Room 本地缓存、WorkManager 静默同步、Media3 自动下载及端侧字幕与 ML Kit 离线翻译。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

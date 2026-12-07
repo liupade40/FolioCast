@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">纸阅声</string>
+    <string name="nav_today">阅读</string>
+    <string name="nav_podcasts">播客</string>
+    <string name="nav_sources">订阅</string>
+    <string name="nav_settings">设置</string>
+    <string name="notification_channel_playback">播客播放控制</string>
+    <string name="notification_channel_download">播客离线缓存</string>
+    <string name="download_notification_channel_name">离线剧集下载</string>
+</resources>
