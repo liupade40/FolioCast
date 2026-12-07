@@ -63,6 +63,7 @@
 项目已配置 [`.github/workflows/release-apk.yml`](.github/workflows/release-apk.yml)，通过根目录 [`version.properties`](version.properties) 统一管理 `VERSION_CODE` 与 `VERSION_NAME`：
 
 1. **触发方式**：
+   - **代码推送自动发布（`push: branches: [main, master]`）**：向 `main` 或 `master` 分支推送代码时，自动递增 `versionCode` 与 `patch` 版本号，提交 `version.properties`（带 `[skip ci]` 防循环），运行单元测试并构建发布 GitHub Release 与 APK。
    - **手动一键发布（`workflow_dispatch`）**：在 GitHub Actions 页面选择 `patch` / `minor` / `major`（或指定 `custom_version_name`），工作流会自动递增 `versionCode` 与 `versionName`、写回并提交 `version.properties`、运行单元测试、打包 APK 并创建对应 `v*` GitHub Release。
    - **标签推送（`push: tags: v*`）**：推送如 `v1.0.2` 标签时自动递增 `versionCode` 并构建发布对应版本 APK 与 `.sha256` 校验文件。
 2. **签名配置（推荐用于覆盖升级）**：

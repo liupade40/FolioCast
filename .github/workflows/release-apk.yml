@@ -18,6 +18,9 @@ on:
         default: ""
         type: string
   push:
+    branches:
+      - main
+      - master
     tags:
       - "v*"
 
@@ -31,6 +34,7 @@ concurrency:
 jobs:
   build-and-release:
     name: Build, Version & Publish APK
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-latest
 
     steps:
@@ -98,6 +102,10 @@ jobs:
                 ;;
             esac
             NEW_NAME="${MAJOR}.${MINOR}.${PATCH}"
+            while git rev-parse "v${NEW_NAME}" >/dev/null 2>&1; do
+              PATCH=$((PATCH + 1))
+              NEW_NAME="${MAJOR}.${MINOR}.${PATCH}"
+            done
             TAG_NAME="v${NEW_NAME}"
           fi
 
@@ -111,8 +119,8 @@ jobs:
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "Bumped version to ${NEW_NAME} (versionCode=${NEW_CODE})"
 
-      - name: Commit bumped version.properties (workflow_dispatch)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Commit bumped version.properties
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'branch')
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
