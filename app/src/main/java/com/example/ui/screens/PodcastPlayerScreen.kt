@@ -513,10 +513,18 @@ fun PodcastPlayerScreen(
                                         val installed = subtitleGenState.installedModelLangs.contains(modelSpec.langCode)
                                         DropdownMenuItem(
                                             text = {
-                                                Text(
-                                                    if (installed) "${modelSpec.displayName} · 已离线"
-                                                    else "${modelSpec.displayName} · 首次下载 ${modelSpec.sizeLabel}"
-                                                )
+                                                Column {
+                                                    Text(
+                                                        text = if (installed) "${modelSpec.displayName} · 已离线"
+                                                        else "${modelSpec.displayName} · 首次下载 ${modelSpec.sizeLabel}",
+                                                        style = MaterialTheme.typography.bodyMedium
+                                                    )
+                                                    Text(
+                                                        text = modelSpec.subtitle,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
                                             },
                                             onClick = {
                                                 showAsrLangMenu = false
@@ -600,9 +608,9 @@ fun PodcastPlayerScreen(
                             Text("尚无时间轴字幕", style = MaterialTheme.typography.titleSmall)
                             Text(
                                 if (!ep.transcriptUrl.isNullOrBlank()) {
-                                    "该单集附带 RSS 字幕文件，正在加载或可点击「RSS字幕」拉取，也可点击「音频生成字幕」直接从本地音频解码生成。"
+                                    "该单集附带 RSS 字幕文件，正在加载或可点击「RSS字幕」拉取，也可点击「音频生成字幕」选择 SenseVoice 高精度引擎离线生成。"
                                 } else {
-                                    "点击「音频生成字幕」选择语音语种后，将直接解码该剧集音频在本地离线生成带时间轴字幕（无需录音权限），随后可用 ML Kit 离线翻译。"
+                                    "点击「音频生成字幕」，推荐选择 SenseVoice 高精度引擎直接解码音频离线生成带标点时间轴字幕（无需录音权限），随后可用 ML Kit 离线翻译。"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

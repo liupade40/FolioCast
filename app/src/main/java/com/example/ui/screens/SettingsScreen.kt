@@ -279,7 +279,7 @@ fun SettingsScreen(
         item {
             SettingsCard(title = "端侧音频字幕识别模型（无需录音权限）") {
                 Text(
-                    "直接解码本地 MP3/MP4 音轨生成带时间轴字幕，无需麦克风录音权限。",
+                    "直接解码本地 MP3/MP4 音轨生成带时间轴字幕，无需麦克风录音权限。推荐优先下载 SenseVoice 高精度多语种模型（自带标点与 VAD 断句）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -295,7 +295,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(spec.displayName, style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                spec.sizeLabel,
+                                "${spec.sizeLabel} · ${spec.subtitle}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

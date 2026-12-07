@@ -20,7 +20,7 @@
 - **三层本地字幕来源**：
   1. **RSS 外挂字幕（`RSS`）**：自动识别并加载 Podcasting 2.0 `<podcast:transcript>`（支持 SRT、WebVTT、JSON 及纯文本格式）。
   2. **媒体内嵌字幕轨（`内嵌`）**：播放自带字幕轨的 MP4/HLS 媒体时自动捕获并存入本地数据库。
-  3. **直接解码音频识别（`音频识别`）**：针对无外挂字幕的普通播客，通过 Android `MediaExtractor` + `MediaCodec` 直接将音频解码重采样为 16kHz 单声道 PCM，交由本地 **Vosk** 离线语音识别模型（支持英语、简体中文、日语）生成带时间轴的字幕——**全程不调用麦克风，无需录音权限**。
+  3. **直接解码音频识别（`音频识别`）**：针对无外挂字幕的普通播客，通过 Android `MediaExtractor` + `MediaCodec` 直接将音频解码重采样为 16kHz 单声道 PCM，优先推荐使用 **Sherpa-ONNX（SenseVoice-small int8）+ 智能停顿断句**生成带标点与语种自适应的多语种字幕（支持中/英/日/韩/粤及混说），同时保留轻量 **Vosk** 引擎适配低配机型——**全程不调用麦克风，无需录音权限**。
 - **ML Kit 端侧离线翻译**：集成 Google ML Kit 语种识别（Language ID）与端侧翻译（On-Device Translation），支持文章双语对照阅读与播客字幕逐条离线翻译，结果持久化缓存至 Room，并在设置页提供离线语言包管理。
 
 ---
@@ -34,7 +34,7 @@
 | 媒体与离线缓存 | AndroidX Media3（ExoPlayer、MediaSessionService、DownloadService、SimpleCache、OkHttpDataSource） |
 | 后台调度 | WorkManager（`PeriodicWorkRequest` 周期静默同步） |
 | 网络与 XML 解析 | OkHttp + 自研容错 `XmlPullParser`（RSS 2.0 / Atom 1.0 / Podcast / OPML） |
-| 端侧字幕与翻译 | Android `MediaExtractor` / `MediaCodec` + Vosk Android（`0.3.75`）+ Google ML Kit Language ID & Translate |
+| 端侧字幕与翻译 | Android `MediaExtractor` / `MediaCodec` + Sherpa-ONNX（SenseVoice int8）/ Vosk（`0.3.75`）+ Google ML Kit Language ID & Translate |
 | 图片加载与测试 | Coil Compose、JUnit 4、Robolectric |
 
 ---

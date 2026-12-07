@@ -46,6 +46,8 @@ mlkitTranslate = "17.0.3"
 mlkitLanguageId = "17.0.6"
 kotlinxSerializationJson = "1.8.0"
 voskAndroid = "0.3.75"
+sherpaOnnx = "8.6.10"
+commonsCompress = "1.27.1"
 
 
 [libraries]
@@ -110,6 +112,8 @@ mlkit-translate = { group = "com.google.mlkit", name = "translate", version.ref 
 mlkit-language-id = { group = "com.google.mlkit", name = "language-id", version.ref = "mlkitLanguageId" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
 vosk-android = { group = "com.alphacephei", name = "vosk-android", version.ref = "voskAndroid" }
+sherpa-onnx = { group = "com.bihe0832.android", name = "lib-sherpa-onnx", version.ref = "sherpaOnnx" }
+commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
 
 
 [plugins]

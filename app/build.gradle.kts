@@ -149,6 +149,8 @@ dependencies {
   implementation(libs.mlkit.translate)
   implementation(libs.mlkit.language.id)
   implementation(libs.vosk.android)
+  implementation(libs.sherpa.onnx)
+  implementation(libs.commons.compress)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

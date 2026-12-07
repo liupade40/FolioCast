@@ -13,6 +13,10 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import com.example.data.local.SubtitleCueEntity
 import com.example.data.local.SubtitleSource
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,21 +35,32 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Request
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.vosk.LibVosk
 import org.vosk.LogLevel
 import org.vosk.Model
 import org.vosk.Recognizer
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteOrder
 import java.util.zip.ZipInputStream
 
+enum class AsrEngine {
+    SHERPA_SENSE_VOICE,
+    VOSK
+}
+
 data class AsrModelSpec(
     val langCode: String,
     val displayName: String,
+    val subtitle: String,
     val sizeLabel: String,
-    val downloadUrl: String
+    val downloadUrl: String,
+    val engine: AsrEngine,
+    val vadDownloadUrl: String? = null
 )
 
 data class SubtitleGenerationState(
@@ -70,22 +85,36 @@ class LocalAudioSubtitleGenerator(
 
     val supportedModels = listOf(
         AsrModelSpec(
+            langCode = "sensevoice",
+            displayName = "SenseVoice 高精度多语种 (推荐)",
+            subtitle = "中/英/日/韩/粤混说 · 自带标点 · 智能停顿断句",
+            sizeLabel = "约 156 MB",
+            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+            engine = AsrEngine.SHERPA_SENSE_VOICE
+        ),
+        AsrModelSpec(
             langCode = "en",
-            displayName = "英语识别模型 (English)",
+            displayName = "Vosk 轻量英语模型",
+            subtitle = "无标点 · 占用极低，适合老旧低配设备",
             sizeLabel = "约 40 MB",
-            downloadUrl = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+            downloadUrl = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip",
+            engine = AsrEngine.VOSK
         ),
         AsrModelSpec(
             langCode = "zh",
-            displayName = "中文识别模型 (简体中文)",
+            displayName = "Vosk 轻量中文模型",
+            subtitle = "无标点 · 占用极低，适合老旧低配设备",
             sizeLabel = "约 42 MB",
-            downloadUrl = "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip"
+            downloadUrl = "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip",
+            engine = AsrEngine.VOSK
         ),
         AsrModelSpec(
             langCode = "ja",
-            displayName = "日语识别模型 (日本語)",
+            displayName = "Vosk 轻量日语模型",
+            subtitle = "无标点 · 占用极低，适合老旧低配设备",
             sizeLabel = "约 48 MB",
-            downloadUrl = "https://alphacephei.com/vosk/models/vosk-model-small-ja-0.22.zip"
+            downloadUrl = "https://alphacephei.com/vosk/models/vosk-model-small-ja-0.22.zip",
+            engine = AsrEngine.VOSK
         )
     )
 
@@ -95,16 +124,33 @@ class LocalAudioSubtitleGenerator(
     val state: StateFlow<SubtitleGenerationState> = _state.asStateFlow()
 
     private fun modelsRootDir(): File {
-        val dir = File(appContext.filesDir, "vosk_models")
+        val dir = File(appContext.filesDir, "asr_models")
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
 
-    private fun modelDir(langCode: String): File = File(modelsRootDir(), langCode)
+    private fun legacyVoskRootDir(): File = File(appContext.filesDir, "vosk_models")
+
+    private fun modelDir(langCode: String): File {
+        val primary = File(modelsRootDir(), langCode)
+        if (primary.exists()) return primary
+        val legacy = File(legacyVoskRootDir(), langCode)
+        if (legacy.exists()) return legacy
+        return primary
+    }
 
     fun isModelInstalled(langCode: String): Boolean {
+        val spec = supportedModels.firstOrNull { it.langCode == langCode } ?: return false
         val dir = modelDir(langCode)
-        return dir.exists() && File(dir, "am/final.mdl").exists()
+        if (!dir.exists()) return false
+        return when (spec.engine) {
+            AsrEngine.SHERPA_SENSE_VOICE -> {
+                File(dir, "model.int8.onnx").exists() && File(dir, "tokens.txt").exists()
+            }
+            AsrEngine.VOSK -> {
+                File(dir, "am/final.mdl").exists()
+            }
+        }
     }
 
     private fun scanInstalledModels(): Set<String> {
@@ -136,49 +182,46 @@ class LocalAudioSubtitleGenerator(
             deleteRecursively()
             mkdirs()
         }
-        val targetDir = modelDir(langCode)
+        val targetDir = File(modelsRootDir(), langCode)
 
         return@withContext try {
-            val request = Request.Builder().url(spec.downloadUrl).build()
-            MediaDownloadContainer.getOkHttpClient().newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("模型下载失败 (HTTP ${resp.code})")
-                }
-                val body = resp.body ?: throw IllegalStateException("模型响应为空")
-                val totalBytes = body.contentLength()
-                var downloadedBytes = 0L
+            when (spec.engine) {
+                AsrEngine.SHERPA_SENSE_VOICE -> {
+                    val archiveFile = File(tempDir, "sensevoice.tar.bz2")
+                    downloadFile(spec.downloadUrl, archiveFile) { pct ->
+                        _state.update { it.copy(modelDownloadProgress = (pct * 0.85f).coerceIn(0f, 0.85f)) }
+                    }
 
-                val zipFile = File(tempDir, "model.zip")
-                body.byteStream().use { input ->
-                    FileOutputStream(zipFile).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            downloadedBytes += read
-                            if (totalBytes > 0L) {
-                                _state.update {
-                                    it.copy(modelDownloadProgress = (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 0.85f))
-                                }
-                            }
-                        }
+                    _state.update { it.copy(modelDownloadProgress = 0.9f) }
+                    extractTarBz2SenseVoice(archiveFile, tempDir)
+                    archiveFile.delete()
+
+                    if (!File(tempDir, "model.int8.onnx").exists() ||
+                        !File(tempDir, "tokens.txt").exists()
+                    ) {
+                        throw IllegalStateException("解压后的 SenseVoice 模型文件不完整")
                     }
                 }
+                AsrEngine.VOSK -> {
+                    val zipFile = File(tempDir, "model.zip")
+                    downloadFile(spec.downloadUrl, zipFile) { pct ->
+                        _state.update { it.copy(modelDownloadProgress = (pct * 0.85f).coerceIn(0f, 0.85f)) }
+                    }
 
-                _state.update { it.copy(modelDownloadProgress = 0.9f) }
-                unzipStrippingTopFolder(zipFile, tempDir)
-                zipFile.delete()
+                    _state.update { it.copy(modelDownloadProgress = 0.9f) }
+                    unzipStrippingTopFolder(zipFile, tempDir)
+                    zipFile.delete()
 
-                if (!File(tempDir, "am/final.mdl").exists()) {
-                    throw IllegalStateException("解压后的模型文件不完整")
+                    if (!File(tempDir, "am/final.mdl").exists()) {
+                        throw IllegalStateException("解压后的 Vosk 模型文件不完整")
+                    }
                 }
+            }
 
-                targetDir.deleteRecursively()
-                if (!tempDir.renameTo(targetDir)) {
-                    tempDir.copyRecursively(targetDir, overwrite = true)
-                    tempDir.deleteRecursively()
-                }
+            targetDir.deleteRecursively()
+            if (!tempDir.renameTo(targetDir)) {
+                tempDir.copyRecursively(targetDir, overwrite = true)
+                tempDir.deleteRecursively()
             }
             refreshInstalledModels()
             _state.update { it.copy(downloadingModelLang = null, modelDownloadProgress = 1f) }
@@ -196,8 +239,36 @@ class LocalAudioSubtitleGenerator(
         }
     }
 
+    private fun downloadFile(url: String, destFile: File, onProgress: (Float) -> Unit) {
+        val request = Request.Builder().url(url).build()
+        MediaDownloadContainer.getOkHttpClient().newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("模型下载失败 (HTTP ${resp.code})")
+            }
+            val body = resp.body ?: throw IllegalStateException("模型响应为空")
+            val totalBytes = body.contentLength()
+            var downloadedBytes = 0L
+
+            body.byteStream().use { input ->
+                FileOutputStream(destFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read
+                        if (totalBytes > 0L) {
+                            onProgress(downloadedBytes.toFloat() / totalBytes.toFloat())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun deleteModel(langCode: String) {
-        modelDir(langCode).deleteRecursively()
+        File(modelsRootDir(), langCode).deleteRecursively()
+        File(legacyVoskRootDir(), langCode).deleteRecursively()
         refreshInstalledModels()
     }
 
@@ -211,6 +282,11 @@ class LocalAudioSubtitleGenerator(
     ) {
         generationJob?.cancel()
         generationJob = scope.launch {
+            val spec = supportedModels.firstOrNull { it.langCode == langCode }
+                ?: run {
+                    _state.update { it.copy(errorMessage = "未知的识别模型") }
+                    return@launch
+                }
             try {
                 if (!isModelInstalled(langCode)) {
                     _state.update {
@@ -218,7 +294,7 @@ class LocalAudioSubtitleGenerator(
                             isGenerating = true,
                             activeEpisodeId = episodeId,
                             progress = 0f,
-                            statusText = "正在下载离线语音识别模型…",
+                            statusText = "正在下载「${spec.displayName}」…",
                             errorMessage = null
                         )
                     }
@@ -241,62 +317,41 @@ class LocalAudioSubtitleGenerator(
                         isGenerating = true,
                         activeEpisodeId = episodeId,
                         progress = 0.02f,
-                        statusText = "正在初始化本地模型并读取音频…",
+                        statusText = "正在初始化本地模型并解码音频…",
                         errorMessage = null
                     )
                 }
 
                 onPrepareEpisodeCues()
 
-                LibVosk.setLogLevel(LogLevel.WARNINGS)
-                val model = Model(modelDir(langCode).absolutePath)
-                var recognizer: Recognizer? = null
-                var generatedCount = 0
-
-                try {
-                    recognizer = Recognizer(model, TARGET_SAMPLE_RATE.toFloat()).apply {
-                        setWords(true)
-                    }
-
-                    decodeAndRecognize(
-                        mediaUrl = mediaUrl,
-                        recognizer = recognizer,
-                        episodeId = episodeId,
-                        onProgress = { pct ->
-                            _state.update {
-                                it.copy(
-                                    progress = pct.coerceIn(0.02f, 0.99f),
-                                    statusText = "正在直接解码音频识别字幕 ${(pct * 100).toInt()}%"
-                                )
-                            }
-                        },
-                        onCue = { cue ->
-                            generatedCount++
-                            onCueGenerated(cue)
-                        }
-                    )
-
-                    // Flush remaining tail audio in Vosk
-                    val finalJson = recognizer.finalResult
-                    val tailCues = parseVoskResultToCues(finalJson, episodeId)
-                    for (cue in tailCues) {
-                        generatedCount++
-                        onCueGenerated(cue)
-                    }
-
-                    _state.update {
-                        it.copy(
-                            isGenerating = false,
-                            activeEpisodeId = null,
-                            progress = 1f,
-                            statusText = ""
+                val generatedCount = when (spec.engine) {
+                    AsrEngine.SHERPA_SENSE_VOICE -> {
+                        runSherpaSenseVoicePipeline(
+                            episodeId = episodeId,
+                            mediaUrl = mediaUrl,
+                            modelFolder = modelDir(langCode),
+                            onCueGenerated = onCueGenerated
                         )
                     }
-                    onCompleted(generatedCount)
-                } finally {
-                    runCatching { recognizer?.close() }
-                    runCatching { model.close() }
+                    AsrEngine.VOSK -> {
+                        runVoskPipeline(
+                            episodeId = episodeId,
+                            mediaUrl = mediaUrl,
+                            modelFolder = modelDir(langCode),
+                            onCueGenerated = onCueGenerated
+                        )
+                    }
                 }
+
+                _state.update {
+                    it.copy(
+                        isGenerating = false,
+                        activeEpisodeId = null,
+                        progress = 1f,
+                        statusText = ""
+                    )
+                }
+                onCompleted(generatedCount)
             } catch (_: CancellationException) {
                 _state.update {
                     it.copy(
@@ -333,12 +388,306 @@ class LocalAudioSubtitleGenerator(
         }
     }
 
-    private suspend fun decodeAndRecognize(
-        mediaUrl: String,
-        recognizer: Recognizer,
+    private suspend fun runSherpaSenseVoicePipeline(
         episodeId: Long,
+        mediaUrl: String,
+        modelFolder: File,
+        onCueGenerated: suspend (SubtitleCueEntity) -> Unit
+    ): Int {
+        val senseVoiceModelPath = File(modelFolder, "model.int8.onnx").absolutePath
+        val tokensPath = File(modelFolder, "tokens.txt").absolutePath
+
+        val recognizerConfig = OfflineRecognizerConfig(
+            modelConfig = OfflineModelConfig(
+                senseVoice = OfflineSenseVoiceModelConfig(
+                    model = senseVoiceModelPath,
+                    language = "auto",
+                    useInverseTextNormalization = true
+                ),
+                tokens = tokensPath,
+                numThreads = 2,
+                provider = "cpu",
+                debug = false
+            ),
+            decodingMethod = "greedy_search"
+        )
+
+        val recognizer = OfflineRecognizer(assetManager = null, config = recognizerConfig)
+        val segmenter = AdaptiveSpeechSegmenter(TARGET_SAMPLE_RATE)
+        var generatedCount = 0
+
+        suspend fun transcribeSegment(startSample: Long, samples: FloatArray) {
+            if (samples.size < TARGET_SAMPLE_RATE / 4) return
+            val startMs = (startSample * 1000L) / TARGET_SAMPLE_RATE
+            val durMs = (samples.size.toLong() * 1000L) / TARGET_SAMPLE_RATE
+            val endMs = startMs + durMs.coerceAtLeast(600L)
+
+            val stream = recognizer.createStream()
+            try {
+                stream.acceptWaveform(samples, TARGET_SAMPLE_RATE)
+                recognizer.decode(stream)
+                val rawText = recognizer.getResult(stream).text
+                val cleanText = cleanSenseVoiceText(rawText)
+                if (cleanText.isNotEmpty()) {
+                    generatedCount++
+                    onCueGenerated(
+                        SubtitleCueEntity(
+                            episodeId = episodeId,
+                            startMs = startMs,
+                            endMs = endMs,
+                            originalText = cleanText,
+                            sourceType = SubtitleSource.ON_DEVICE_ASR
+                        )
+                    )
+                }
+            } finally {
+                stream.release()
+            }
+        }
+
+        try {
+            decodeAudioStream(
+                mediaUrl = mediaUrl,
+                onProgress = { pct ->
+                    _state.update {
+                        it.copy(
+                            progress = pct.coerceIn(0.02f, 0.99f),
+                            statusText = "SenseVoice 正在高精度识别字幕 ${(pct * 100).toInt()}%"
+                        )
+                    }
+                },
+                onPcmChunk = { chunk, sampleRate, channelCount ->
+                    val floats = convertPcmTo16kMonoFloats(chunk, sampleRate, channelCount)
+                    val readySegments = segmenter.pushSamples(floats)
+                    for ((startSample, segSamples) in readySegments) {
+                        transcribeSegment(startSample, segSamples)
+                    }
+                }
+            )
+
+            val tailSegments = segmenter.flush()
+            for ((startSample, segSamples) in tailSegments) {
+                transcribeSegment(startSample, segSamples)
+            }
+            return generatedCount
+        } finally {
+            runCatching { recognizer.release() }
+        }
+    }
+
+    /**
+     * Energy-adaptive pause segmenter operating on 20 ms frames (320 samples @ 16 kHz).
+     * Splits utterances at natural speech pauses or minimum-energy valleys between 1.8 s and 10 s,
+     * preserving 160 ms lead/tail context so SenseVoice never clips initial/final syllables.
+     */
+    private class AdaptiveSpeechSegmenter(private val sampleRate: Int) {
+        private val frameSize = (sampleRate * 20) / 1000 // 320 samples = 20ms
+        private val minSpeechFrames = 15                 // 300ms minimum utterance
+        private val preferredSplitFrames = 90            // 1.8s before honoring short pauses
+        private val minSilenceBreakFrames = 18           // 360ms pause triggers natural split
+        private val maxSegmentFrames = 500               // 10s cap before cutting at lowest-energy valley
+
+        private val pendingFrame = FloatArray(frameSize)
+        private var pendingCount = 0
+        private var totalSamplesProcessed = 0L
+
+        private var noiseFloorRms = 0.008f
+        private val activeFrames = mutableListOf<FloatArray>()
+        private val activeFrameRms = mutableListOf<Float>()
+        private var activeStartSample = 0L
+        private var silentRunFrames = 0
+        private val preRollFrames = ArrayDeque<FloatArray>(8)
+
+        fun pushSamples(samples: FloatArray): List<Pair<Long, FloatArray>> {
+            val out = mutableListOf<Pair<Long, FloatArray>>()
+            var offset = 0
+            while (offset < samples.size) {
+                val take = minOf(frameSize - pendingCount, samples.size - offset)
+                System.arraycopy(samples, offset, pendingFrame, pendingCount, take)
+                pendingCount += take
+                offset += take
+                if (pendingCount == frameSize) {
+                    val frame = pendingFrame.copyOf()
+                    pendingCount = 0
+                    processFrame(frame, totalSamplesProcessed)?.let { out += it }
+                    totalSamplesProcessed += frameSize
+                }
+            }
+            return out
+        }
+
+        fun flush(): List<Pair<Long, FloatArray>> {
+            val out = mutableListOf<Pair<Long, FloatArray>>()
+            if (pendingCount > 0) {
+                val frame = FloatArray(frameSize)
+                System.arraycopy(pendingFrame, 0, frame, 0, pendingCount)
+                pendingCount = 0
+                processFrame(frame, totalSamplesProcessed)?.let { out += it }
+                totalSamplesProcessed += frameSize
+            }
+            if (activeFrames.size >= minSpeechFrames) {
+                out += emitActiveSegment(activeFrames.size)
+            } else {
+                activeFrames.clear()
+                activeFrameRms.clear()
+            }
+            return out
+        }
+
+        private fun processFrame(frame: FloatArray, frameStartSample: Long): Pair<Long, FloatArray>? {
+            var sumSq = 0.0
+            for (v in frame) sumSq += (v * v).toDouble()
+            val rms = kotlin.math.sqrt(sumSq / frame.size).toFloat()
+
+            val speechThreshold = maxOf(0.012f, noiseFloorRms * 2.6f)
+            val isSpeech = rms >= speechThreshold
+            if (!isSpeech) {
+                noiseFloorRms = (noiseFloorRms * 0.94f + rms * 0.06f).coerceIn(0.002f, 0.025f)
+            }
+
+            if (activeFrames.isEmpty()) {
+                if (isSpeech) {
+                    val preCount = preRollFrames.size
+                    activeStartSample = (frameStartSample - preCount.toLong() * frameSize).coerceAtLeast(0L)
+                    while (preRollFrames.isNotEmpty()) {
+                        val pre = preRollFrames.removeFirst()
+                        activeFrames += pre
+                        activeFrameRms += 0.01f
+                    }
+                    activeFrames += frame
+                    activeFrameRms += rms
+                    silentRunFrames = 0
+                } else {
+                    if (preRollFrames.size >= 6) preRollFrames.removeFirst()
+                    preRollFrames.addLast(frame)
+                }
+                return null
+            }
+
+            activeFrames += frame
+            activeFrameRms += rms
+            silentRunFrames = if (isSpeech) 0 else silentRunFrames + 1
+
+            val count = activeFrames.size
+            if (count >= preferredSplitFrames && silentRunFrames >= minSilenceBreakFrames) {
+                val keepCount = (count - minSilenceBreakFrames / 2).coerceAtLeast(minSpeechFrames)
+                return emitActiveSegment(keepCount)
+            }
+
+            if (count >= maxSegmentFrames) {
+                var minIdx = count - 1
+                var minEnergy = Float.MAX_VALUE
+                val searchStart = (count * 2) / 3
+                for (i in searchStart until count) {
+                    if (activeFrameRms[i] < minEnergy) {
+                        minEnergy = activeFrameRms[i]
+                        minIdx = i
+                    }
+                }
+                return emitActiveSegment((minIdx + 1).coerceAtLeast(minSpeechFrames))
+            }
+            return null
+        }
+
+        private fun emitActiveSegment(takeFrames: Int): Pair<Long, FloatArray> {
+            val clamped = takeFrames.coerceIn(1, activeFrames.size)
+            val merged = FloatArray(clamped * frameSize)
+            for (i in 0 until clamped) {
+                System.arraycopy(activeFrames[i], 0, merged, i * frameSize, frameSize)
+            }
+            val segStart = activeStartSample
+
+            val remaining = activeFrames.size - clamped
+            if (remaining > 0) {
+                val leftoverFrames = activeFrames.subList(clamped, activeFrames.size).toList()
+                val leftoverRms = activeFrameRms.subList(clamped, activeFrameRms.size).toList()
+                activeFrames.clear()
+                activeFrameRms.clear()
+                activeFrames.addAll(leftoverFrames)
+                activeFrameRms.addAll(leftoverRms)
+                activeStartSample = segStart + clamped.toLong() * frameSize
+            } else {
+                activeFrames.clear()
+                activeFrameRms.clear()
+            }
+            silentRunFrames = 0
+            return segStart to merged
+        }
+    }
+
+    private suspend fun runVoskPipeline(
+        episodeId: Long,
+        mediaUrl: String,
+        modelFolder: File,
+        onCueGenerated: suspend (SubtitleCueEntity) -> Unit
+    ): Int {
+        LibVosk.setLogLevel(LogLevel.WARNINGS)
+        val model = Model(modelFolder.absolutePath)
+        var recognizer: Recognizer? = null
+        var generatedCount = 0
+        val pcmAccumulator = ByteArrayOutputStream(8192)
+
+        try {
+            recognizer = Recognizer(model, TARGET_SAMPLE_RATE.toFloat()).apply {
+                setWords(true)
+            }
+
+            decodeAudioStream(
+                mediaUrl = mediaUrl,
+                onProgress = { pct ->
+                    _state.update {
+                        it.copy(
+                            progress = pct.coerceIn(0.02f, 0.99f),
+                            statusText = "Vosk 轻量引擎正在识别字幕 ${(pct * 100).toInt()}%"
+                        )
+                    }
+                },
+                onPcmChunk = { chunk, sampleRate, channelCount ->
+                    val mono16k = convertPcmTo16kMonoBytes(chunk, sampleRate, channelCount)
+                    if (mono16k.isNotEmpty()) {
+                        pcmAccumulator.write(mono16k)
+                        if (pcmAccumulator.size() >= 4096) {
+                            val bytes = pcmAccumulator.toByteArray()
+                            pcmAccumulator.reset()
+                            if (recognizer.acceptWaveForm(bytes, bytes.size)) {
+                                val cues = parseVoskResultToCues(recognizer.result, episodeId)
+                                for (cue in cues) {
+                                    generatedCount++
+                                    onCueGenerated(cue)
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+
+            if (pcmAccumulator.size() > 0) {
+                val tail = pcmAccumulator.toByteArray()
+                if (recognizer.acceptWaveForm(tail, tail.size)) {
+                    val cues = parseVoskResultToCues(recognizer.result, episodeId)
+                    for (cue in cues) {
+                        generatedCount++
+                        onCueGenerated(cue)
+                    }
+                }
+            }
+
+            val tailCues = parseVoskResultToCues(recognizer.finalResult, episodeId)
+            for (cue in tailCues) {
+                generatedCount++
+                onCueGenerated(cue)
+            }
+            return generatedCount
+        } finally {
+            runCatching { recognizer?.close() }
+            runCatching { model.close() }
+        }
+    }
+
+    private suspend fun decodeAudioStream(
+        mediaUrl: String,
         onProgress: (Float) -> Unit,
-        onCue: suspend (SubtitleCueEntity) -> Unit
+        onPcmChunk: suspend (pcmBytes: ByteArray, sampleRate: Int, channelCount: Int) -> Unit
     ) = withContext(Dispatchers.IO) {
         val dataSourceFactory = MediaDownloadContainer.getReadOnlyCacheDataSourceFactory(appContext)
         val mediaDataSource = CacheDataSourceMediaDataSource(dataSourceFactory, Uri.parse(mediaUrl))
@@ -383,7 +732,6 @@ class LocalAudioSubtitleGenerator(
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            val pcmAccumulator = ByteArrayOutputStream(8192)
             var lastProgressReportTime = 0L
 
             while (!outputDone) {
@@ -432,18 +780,7 @@ class LocalAudioSubtitleGenerator(
                             val chunk = ByteArray(bufferInfo.size)
                             outputBuffer.get(chunk)
 
-                            val mono16k = convertPcmTo16kMono(chunk, sampleRate, channelCount)
-                            if (mono16k.isNotEmpty()) {
-                                pcmAccumulator.write(mono16k)
-                                if (pcmAccumulator.size() >= 4096) {
-                                    val bytes = pcmAccumulator.toByteArray()
-                                    pcmAccumulator.reset()
-                                    if (recognizer.acceptWaveForm(bytes, bytes.size)) {
-                                        val cues = parseVoskResultToCues(recognizer.result, episodeId)
-                                        for (cue in cues) onCue(cue)
-                                    }
-                                }
-                            }
+                            onPcmChunk(chunk, sampleRate, channelCount)
 
                             val now = System.currentTimeMillis()
                             if (durationUs > 0L && now - lastProgressReportTime > 350L) {
@@ -459,14 +796,6 @@ class LocalAudioSubtitleGenerator(
                     }
                 }
             }
-
-            if (pcmAccumulator.size() > 0) {
-                val tail = pcmAccumulator.toByteArray()
-                if (recognizer.acceptWaveForm(tail, tail.size)) {
-                    val cues = parseVoskResultToCues(recognizer.result, episodeId)
-                    for (cue in cues) onCue(cue)
-                }
-            }
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
@@ -475,15 +804,15 @@ class LocalAudioSubtitleGenerator(
         }
     }
 
-    private fun convertPcmTo16kMono(
+    private fun convertPcmTo16kMonoFloats(
         pcm16Bytes: ByteArray,
         sourceSampleRate: Int,
         channelCount: Int
-    ): ByteArray {
-        if (pcm16Bytes.size < 2 || channelCount <= 0 || sourceSampleRate <= 0) return ByteArray(0)
+    ): FloatArray {
+        if (pcm16Bytes.size < 2 || channelCount <= 0 || sourceSampleRate <= 0) return FloatArray(0)
         val totalSamples = pcm16Bytes.size / 2
         val frameCount = totalSamples / channelCount
-        if (frameCount == 0) return ByteArray(0)
+        if (frameCount == 0) return FloatArray(0)
 
         val shortBuf = java.nio.ByteBuffer.wrap(pcm16Bytes)
             .order(ByteOrder.LITTLE_ENDIAN)
@@ -499,18 +828,40 @@ class LocalAudioSubtitleGenerator(
 
         val ratio = sourceSampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
         val outCount = ((frameCount / ratio).toInt()).coerceAtLeast(1)
-        val outBytes = ByteArray(outCount * 2)
+        val outFloats = FloatArray(outCount)
         for (i in 0 until outCount) {
             val srcPos = i * ratio
             val idx0 = srcPos.toInt().coerceIn(0, frameCount - 1)
             val idx1 = (idx0 + 1).coerceIn(0, frameCount - 1)
             val frac = (srcPos - idx0).toFloat()
             val interpolated = monoSamples[idx0] + (monoSamples[idx1] - monoSamples[idx0]) * frac
-            val sample = interpolated.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            outFloats[i] = (interpolated / 32768f).coerceIn(-1f, 1f)
+        }
+        return outFloats
+    }
+
+    private fun convertPcmTo16kMonoBytes(
+        pcm16Bytes: ByteArray,
+        sourceSampleRate: Int,
+        channelCount: Int
+    ): ByteArray {
+        val floats = convertPcmTo16kMonoFloats(pcm16Bytes, sourceSampleRate, channelCount)
+        if (floats.isEmpty()) return ByteArray(0)
+        val outBytes = ByteArray(floats.size * 2)
+        for (i in floats.indices) {
+            val sample = (floats[i] * 32767f).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                .toShort()
             outBytes[i * 2] = (sample.toInt() and 0xFF).toByte()
             outBytes[i * 2 + 1] = ((sample.toInt() shr 8) and 0xFF).toByte()
         }
         return outBytes
+    }
+
+    private fun cleanSenseVoiceText(raw: String): String {
+        return raw.replace(SENSEVOICE_TAG_REGEX, "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     private fun parseVoskResultToCues(rawJson: String, episodeId: Long): List<SubtitleCueEntity> {
@@ -524,7 +875,6 @@ class LocalAudioSubtitleGenerator(
                 return emptyList()
             }
 
-            // Group words into natural subtitle lines (<= 16 words or <= 7 seconds)
             val cues = mutableListOf<SubtitleCueEntity>()
             var chunkStartMs = -1L
             var chunkEndMs = 0L
@@ -583,6 +933,31 @@ class LocalAudioSubtitleGenerator(
         }
     }
 
+    private fun extractTarBz2SenseVoice(archiveFile: File, destDir: File) {
+        BufferedInputStream(archiveFile.inputStream()).use { bis ->
+            BZip2CompressorInputStream(bis).use { bzIn ->
+                TarArchiveInputStream(bzIn).use { tarIn ->
+                    var entry = tarIn.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val fileName = entry.name.substringAfterLast('/')
+                            if (fileName == "model.int8.onnx" || fileName == "tokens.txt") {
+                                val outFile = File(destDir, fileName)
+                                if (!outFile.canonicalPath.startsWith(destDir.canonicalPath)) {
+                                    throw SecurityException("非法压缩包路径")
+                                }
+                                FileOutputStream(outFile).use { fos ->
+                                    tarIn.copyTo(fos)
+                                }
+                            }
+                        }
+                        entry = tarIn.nextEntry
+                    }
+                }
+            }
+        }
+    }
+
     private fun unzipStrippingTopFolder(zipFile: File, destDir: File) {
         ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
             var entry = zis.nextEntry
@@ -592,7 +967,6 @@ class LocalAudioSubtitleGenerator(
                 val relPath = if (slashIdx >= 0) rawName.substring(slashIdx + 1) else rawName
                 if (relPath.isNotBlank()) {
                     val outFile = File(destDir, relPath)
-                    // Zip-slip guard
                     if (!outFile.canonicalPath.startsWith(destDir.canonicalPath)) {
                         throw SecurityException("非法压缩包路径")
                     }
@@ -667,5 +1041,7 @@ class LocalAudioSubtitleGenerator(
 
     companion object {
         private const val TARGET_SAMPLE_RATE = 16_000
+        private const val VAD_WINDOW_SIZE = 512
+        private val SENSEVOICE_TAG_REGEX = Regex("<\\|[^|]+\\|>")
     }
 }
